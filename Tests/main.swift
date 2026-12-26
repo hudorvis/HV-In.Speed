@@ -47,3 +47,33 @@ for (width,height,split) in windows {
 
 check(headingLabel(-45) == "—" && headingLabel(.infinity) == "—", "Invalid headings")
 check(headingLabel(359.9) == "000° N" && headingLabel(47) == "047° NE", "Heading wrap and rounding")
+
+func sample(_ time: Double, _ position: Double, speed: Double, accuracy: Double = 1,
+            filter: inout MotionFilter<Double>, recording: Bool = true) -> MotionFilter<Double>.Reading? {
+    let fix = MotionFilter<Double>.Sample(position: position, time: Date(timeIntervalSince1970: time), accuracy: 3)
+    return filter.accept(fix, speed: speed, speedAccuracy: accuracy, activity: .driving,
+                         smoothing: true, recording: recording, distance: { abs($0 - $1) })
+}
+
+var motion = MotionFilter<Double>()
+let initial = sample(0, 0, speed: 35, accuracy: -1, filter: &motion)
+check(initial?.speed == nil, "Ignore speed with invalid accuracy")
+var metres = 0.0
+for second in 1...9 {
+    let step = sample(Double(second), Double(second), speed: -1, filter: &motion)!
+    metres += step.metres
+    if second >= 3 { check(step.speed == 1, "Slow positions accumulate into walking speed") }
+}
+check(metres == 9, "Walking distance survives sub-threshold steps")
+check(sample(10, 95, speed: 1, filter: &motion) == nil, "Reject a position jump")
+check(sample(10, 95, speed: -1, filter: &motion) == nil, "Reject a jump without valid speed")
+check(sample(10, 10, speed: 90, filter: &motion) == nil, "Reject speed unsupported by movement")
+let acceleration = sample(10, 14, speed: 5, filter: &motion)!
+check(acceleration.speed == 5 && acceleration.displayed! < 5, "Peak independent of smoothing")
+check(acceleration.metres == 5, "Rejected samples leave the distance anchor intact")
+check(sample(10, 14, speed: 5, filter: &motion) == nil, "Reject duplicate time")
+check(sample(25, 200, speed: 4, filter: &motion)?.metres == 0, "Do not bridge a GPS outage")
+motion.resetTrip()
+check(sample(26, 204, speed: 4, filter: &motion)?.metres == 0, "Trip boundary resets distance")
+_ = sample(27, 208, speed: 4, filter: &motion, recording: false)
+check(sample(28, 212, speed: 4, filter: &motion)?.metres == 0, "Exclude idle distance")

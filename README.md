@@ -1,8 +1,8 @@
-# In.Speed v26.11.26.01
+# In.Speed v26.12.27.01
 
-Universal iOS 17+ app, build 3. Open `InSpeed.xcodeproj` and select the shared InSpeed scheme. For a physical device, select your Apple development team under Signing & Capabilities. The app identifier is `au.h-v.in.speed`. The intended Australian price is A$7.99 and is set in App Store Connect.
+Universal iOS 17+ app, source build 4. Open `InSpeed.xcodeproj` and select the shared InSpeed scheme. For a physical device, select your Apple development team under Signing & Capabilities. The app identifier is `au.h-v.in.speed`. The intended Australian price is A$7.99 and is set in App Store Connect.
 
-**Recording.** Start a trip from Speed or Compass. The selected activity determines the speed range and movement thresholds. The range expands when the current trip exceeds the base scale. The bottom-left menu changes the unit system at any time. GPS travel direction takes precedence while moving. At low speeds the compass uses the device heading, with magnetic north as a fallback when true north is unavailable.
+**Recording.** Start a trip from Speed or Compass. The selected activity determines the speed range and movement thresholds. The range expands when the current trip exceeds the base scale. The bottom-left menu changes the unit system at any time. Smoothing applies only to the display. Peak speed uses accepted readings before smoothing. When GPS speed is invalid, the app estimates speed from recent positions. GPS travel direction takes precedence while moving. At low speeds the compass uses the device heading, with magnetic north as a fallback when true north is unavailable.
 
 **Trip summaries.** Distance, active duration, peak speed and valid altitude extrema are stored in the app’s Application Support directory. Combined average is total distance divided by total recorded duration. Auto-pause excludes stationary time after a short dwell. By default a started trip records in the background. Turning that preference off suspends recording when the app leaves the foreground. A restored checkpoint continues the same trip and excludes the time the app was terminated. Checkpoints are saved every ten seconds and when the app backgrounds. Coordinates live only in memory.
 
@@ -12,4 +12,4 @@ Universal iOS 17+ app, build 3. Open `InSpeed.xcodeproj` and select the shared I
 
 ## GitHub build
 
-Extract this ZIP into the repository root, including the hidden .github/workflows directory, and commit the extracted files. A push starts the “Build In.Speed” workflow. The Actions run produces an unsigned Release device archive and separate XCTest results for iPhone and iPad. The archive is for build verification. Installation on hardware or submission to TestFlight requires Apple signing and provisioning.
+For signed uploads, select the **In.Speed** workflow on main in Codemagic. The **In.Speed iOS Compile** workflow produces an unsigned archive only. A push starts the “Build In.Speed” workflow. The Actions run produces an unsigned Release device archive and separate XCTest results for iPhone and iPad. The archive is for build verification. Installation on hardware or submission to TestFlight requires Apple signing and provisioning.

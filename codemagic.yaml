@@ -4,7 +4,7 @@ workflows:
     instance_type: mac_mini_m2
     max_build_duration: 60
     environment:
-      xcode: latest
+      xcode: "27.1"
     scripts:
       - name: Test trip calculations and storage
         script: |
@@ -23,7 +23,7 @@ workflows:
       - build/In.Speed-unsigned.xcarchive.zip
 
   inspeed-testflight:
-    name: In.Speed TestFlight Upload
+    name: In.Speed
     instance_type: mac_mini_m2
     max_build_duration: 60
     integrations:

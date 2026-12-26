@@ -8,6 +8,7 @@ struct ContentView: View {
     @State private var trips = "History"
     @State private var full = false
     @State private var controls = false
+    @State private var hideControls: Task<Void, Never>?
     @Environment(\.openURL) var openURL
     var body: some View {
         GeometryReader { g in
@@ -18,12 +19,16 @@ struct ContentView: View {
                     VStack(spacing: 4) {
                         Instrument(compass:false, full:true)
                         stats.padding(.horizontal,16)
-                    }.padding(.vertical,8).contentShape(Rectangle()).onTapGesture { controls.toggle() }
+                    }.padding(.vertical,8).contentShape(Rectangle()).onTapGesture { toggleControls() }
+                    .onDisappear { hideControls?.cancel() }
                     if controls {
                         VStack { HStack {
                             Button("Done") { full = false; controls = false }
                             Spacer()
-                            Button(model.active == nil ? "Start trip" : "Stop trip", action:model.toggle)
+                            Button(model.active == nil ? "Start trip" : "Stop trip") {
+                                model.toggle()
+                                controls = false
+                            }
                         }.buttonStyle(.borderedProminent).tint(.gray.opacity(0.6)); Spacer() }.padding(8)
                     }
                 } else if split {
@@ -32,7 +37,7 @@ struct ContentView: View {
                             header
                             status
                             Spacer(minLength:0)
-                            if page == "Live" && live == "Speed" && g.size.height >= 380 {
+                            if page == "Live" && live == "Speed" && g.size.height >= 420 {
                                 HStack { number; Spacer() }
                                 stats
                             }
@@ -41,17 +46,16 @@ struct ContentView: View {
                             .padding(.horizontal,12).padding(.vertical,4)
                             .frame(width:AdaptiveLayout.sidebarWidth(for:g.size))
                         Divider()
-                        if page == "Live" && live == "Speed" && g.size.height >= 380 {
+                        if page == "Live" && live == "Speed" && g.size.height >= 420 {
                             Instrument(compass:false)
                         } else { content }
                     }
+                } else if g.size.height < 540 {
+                    ScrollView {
+                        stacked.frame(height: 560)
+                    }
                 } else {
-                    VStack(spacing:8) {
-                        header.frame(maxWidth: 620).padding(.horizontal,24)
-                        status.padding(.horizontal,18)
-                        content
-                        bottom.frame(maxWidth: 620).padding(.horizontal,18)
-                    }.padding(.bottom,8)
+                    stacked
                 }
             }
             .onAppear { updateHeading() }
@@ -63,6 +67,29 @@ struct ContentView: View {
             Button("OK") { model.issue = nil }
         } message: { Text(model.issue ?? "") }
     }
+    private var stacked: some View {
+        VStack(spacing: 8) {
+            header.frame(maxWidth: 620).padding(.horizontal, 24)
+            status.padding(.horizontal, 18)
+            content
+            bottom.frame(maxWidth: 620).padding(.horizontal, 18)
+        }.padding(.bottom, 8)
+    }
+
+    private func toggleControls() {
+        hideControls?.cancel()
+        controls.toggle()
+        guard controls, !UIAccessibility.isVoiceOverRunning else { return }
+        hideControls = Task { @MainActor in
+            do {
+                try await Task.sleep(for: .seconds(5))
+                controls = false
+            } catch {
+                // A second tap or leaving full screen cancels the timeout.
+            }
+        }
+    }
+
     func updateHeading() {
         guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first(where: { $0.activationState == .foregroundActive }) else { return }
         switch scene.interfaceOrientation {
@@ -84,7 +111,7 @@ struct ContentView: View {
         HStack(spacing:0) {
             ForEach(items,id:\.self) { item in
                 Button { selection.wrappedValue = item } label: {
-                    Text(item).font(.system(size: primary ? 15 : 14,weight: selection.wrappedValue == item ? .semibold : .regular))
+                    Text(item).lineLimit(1).minimumScaleFactor(0.75).font(.system(size: primary ? 15 : 14,weight: selection.wrappedValue == item ? .semibold : .regular))
                         .foregroundStyle(.white.opacity(selection.wrappedValue == item ? 1 : 0.62))
                         .frame(maxWidth:.infinity).frame(height:primary ? 38 : 34)
                         .background { if selection.wrappedValue == item { Capsule().fill(.white.opacity(0.14)) } }
@@ -121,7 +148,7 @@ struct ContentView: View {
             } label: { Label(model.units.rawValue,systemImage:"ruler").frame(maxWidth:.infinity) }
             Divider().frame(height:24)
             Button { controls = false; full = true } label: { Label("Full Screen",systemImage:"arrow.up.left.and.arrow.down.right").frame(maxWidth:.infinity) }
-        }.font(.system(size:14,weight:.medium)).frame(height:54).background(Capsule().fill(.white.opacity(0.05))).overlay(Capsule().stroke(.white.opacity(0.12))).buttonStyle(.plain)
+        }.font(.system(size:14,weight:.medium)).lineLimit(1).minimumScaleFactor(0.8).frame(height:54).background(Capsule().fill(.white.opacity(0.05))).overlay(Capsule().stroke(.white.opacity(0.12))).buttonStyle(.plain)
     }
     @ViewBuilder var content: some View {
         if page == "Trips" { TripViews(section:trips) }
@@ -140,17 +167,34 @@ struct ContentView: View {
         }
     }
     var number: some View {
-HStack(alignment:.firstTextBaseline,spacing:5) {
-                        Text(model.speed.map { String(format:"%.1f",model.units.speed($0)) } ?? "—").font(.system(size:34,weight:.light,design:.rounded))
-                        Text(model.units.speedUnit).foregroundStyle(.secondary)
-                    }
+        HStack(alignment: .firstTextBaseline, spacing: 5) {
+            Text(model.speed.map { String(format: "%.1f", model.units.speed($0)) } ?? "—")
+                .font(.system(size: 34, weight: .light, design: .rounded))
+            Text(model.units.speedUnit).foregroundStyle(.secondary)
+        }
     }
+
     var stats: some View {
-        HStack(spacing:3) {
-            ForEach(statItems,id:\.0) { item in
-                VStack(spacing:3) { Text(item.0).font(.caption2).foregroundStyle(.secondary); Text(item.1).font(.subheadline.monospacedDigit()).lineLimit(1).minimumScaleFactor(0.65) }.frame(maxWidth:.infinity)
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 4) {
+                ForEach(statItems, id: \.0) { item in
+                    statistic(item).fixedSize(horizontal: true, vertical: false)
+                        .frame(maxWidth: .infinity)
+                }
+            }
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
+                ForEach(statItems, id: \.0) { item in
+                    statistic(item)
+                }
             }
         }
+    }
+
+    private func statistic(_ item: (String, String)) -> some View {
+        VStack(spacing: 3) {
+            Text(item.0).font(.caption2).foregroundStyle(.secondary)
+            Text(item.1).font(.subheadline.monospacedDigit())
+        }.lineLimit(1).minimumScaleFactor(0.75)
     }
     var statItems: [(String,String)] {
         let t = model.active

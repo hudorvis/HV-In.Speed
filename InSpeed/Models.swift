@@ -5,6 +5,13 @@ enum Activity: String, Codable, CaseIterable {
     var scaleKMH: Double {
         switch self { case .driving: return 160; case .cycling: return 60; case .boating: return 80; case .walking: return 10 }
     }
+    var speedLimit: Double {
+        switch self {
+        case .walking: return 12
+        case .cycling: return 45
+        case .boating, .driving: return 130
+        }
+    }
     var stopSpeed: Double { self == .walking ? 0.28 : (self == .driving ? 0.9 : 0.5) }
 }
 enum Units: String, CaseIterable, Codable {
@@ -37,12 +44,100 @@ enum SpeedFilter {
     static func plausible(_ speed: Double, previous: Double?, seconds: Double,
                           distance: Double, uncertainty: Double, activity: Activity) -> Bool {
         guard speed.isFinite, speed >= 0 else { return false }
-        let cap = activity == .walking ? 12.0 : (activity == .cycling ? 45.0 : 130.0)
-        guard speed <= cap else { return false }
+        guard speed <= activity.speedLimit else { return false }
         guard let previous, seconds > 0, seconds <= 10 else { return true }
         let acceleration = activity == .walking ? 3.0 : (activity == .cycling ? 5.0 : 12.0)
         return speed <= previous + acceleration * seconds ||
             speed * seconds <= distance + max(3, uncertainty)
+    }
+}
+
+// Keep positions in memory only. A short window lets sub-threshold steps
+// accumulate when Core Location cannot provide a valid speed.
+struct MotionFilter<Position> {
+    struct Sample {
+        let position: Position
+        let time: Date
+        let accuracy: Double
+    }
+
+    struct Reading {
+        let speed: Double?
+        let displayed: Double?
+        let metres: Double
+    }
+
+    private var recent: [Sample] = []
+    private var anchor: Sample?
+    private var previousSpeed: Double?
+    private var displayed: Double?
+
+    mutating func resetTrip() {
+        anchor = nil
+    }
+
+    mutating func accept(_ sample: Sample, speed: Double, speedAccuracy: Double,
+                         activity: Activity, smoothing: Bool, recording: Bool,
+                         distance: (Position, Position) -> Double) -> Reading? {
+        let previous = recent.last
+        let dt = previous.map { sample.time.timeIntervalSince($0.time) } ?? 0
+        guard previous == nil || dt > 0 else { return nil }
+        if dt > 10 { self = MotionFilter() }
+        let delta = recent.last.map { distance(sample.position, $0.position) } ?? 0
+        let uncertainty = sample.accuracy + (recent.last?.accuracy ?? 0)
+        guard delta.isFinite, delta <= activity.speedLimit * dt + uncertainty else { return nil }
+
+        let hasSpeed = speed >= 0 && (0...5).contains(speedAccuracy)
+        let raw: Double?
+        if hasSpeed {
+            // Reject implausible position jumps even below the activity cap.
+            let fastest = max(speed, previousSpeed ?? speed)
+            guard delta <= fastest * dt + max(5, uncertainty) + 3 * dt * dt else { return nil }
+            raw = speed
+        } else if let first = recent.first {
+            if let previousSpeed, delta > previousSpeed * dt + 6 * dt * dt + max(5, uncertainty) {
+                return nil
+            }
+            let elapsed = sample.time.timeIntervalSince(first.time)
+            let movement = distance(sample.position, first.position)
+            let noise = max(3, max(first.accuracy, sample.accuracy) * 0.7)
+            raw = movement >= noise ? movement / elapsed : 0
+        } else {
+            raw = nil
+        }
+        if let raw, !SpeedFilter.plausible(raw, previous: previousSpeed, seconds: dt,
+                                          distance: delta, uncertainty: sample.accuracy,
+                                          activity: activity) { return nil }
+
+        recent.removeAll { sample.time.timeIntervalSince($0.time) >= 6 }
+        recent.append(sample)
+        previousSpeed = raw
+        let moving = (raw ?? 0) >= activity.stopSpeed
+        let alpha = smoothing ? 1 - exp(-max(0.5, dt) / 1.2) : 1
+        if let raw, moving {
+            displayed = displayed.map { $0 + alpha * (raw - $0) } ?? raw
+        } else {
+            displayed = raw.map { _ in 0 }
+        }
+
+        var metres = 0.0
+        if !recording {
+            anchor = nil
+        } else if let origin = anchor, moving {
+            let travelled = distance(sample.position, origin.position)
+            if travelled >= max(2, min(12, sample.accuracy * 0.65)) {
+                metres = travelled
+                anchor = sample
+            }
+        } else if anchor == nil || hasSpeed {
+            anchor = sample
+        } else {
+            // Keep the fallback anchor within the same window as the speed estimate.
+            if let first = recent.first, let origin = anchor, origin.time < first.time {
+                anchor = first
+            }
+        }
+        return Reading(speed: raw, displayed: displayed, metres: metres)
     }
 }
 

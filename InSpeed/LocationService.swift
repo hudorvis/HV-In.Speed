@@ -14,14 +14,31 @@ final class LocationService: NSObject, ObservableObject, CLLocationManagerDelega
     @Published private(set) var quality = "Acquiring GPS"
     @Published private(set) var authorization = CLAuthorizationStatus.notDetermined
     @Published private(set) var paused = false
-    @Published var activity: Activity { didSet { defaults.set(activity.rawValue, forKey: "activity"); configure() } }
+    @Published var activity: Activity {
+        didSet {
+            guard oldValue != activity else { return }
+            defaults.set(activity.rawValue, forKey: "activity")
+            invalidate()
+            configure()
+        }
+    }
     @Published var units: Units { didSet { defaults.set(units.rawValue, forKey: "units") } }
     @Published var smoothing: Bool { didSet { defaults.set(smoothing, forKey: "smooth") } }
-    @Published var autoPause: Bool { didSet { defaults.set(autoPause, forKey: "pause"); if !autoPause { paused = false } } }
+    @Published var autoPause: Bool {
+        didSet {
+            tick()
+            defaults.set(autoPause, forKey: "pause")
+            slowSince = nil
+            paused = false
+        }
+    }
     @Published var heightUnit: String { didSet { defaults.set(heightUnit, forKey: "height") } }
     @Published var background: Bool { didSet { defaults.set(background, forKey: "background"); configure() } }
     private let defaults = UserDefaults.standard
-    private var previous: CLLocation?, anchor: CLLocation?, compass: CLHeading?
+    private var motion = MotionFilter<CLLocation>()
+    private var previous: CLLocation?
+    private var compass: CLHeading?
+    private var acceptFrom = Date.distantPast
     private var lastTick = ContinuousClock.now
     private var lastSave = Date(), foreground = true, loaded = false
     private var newestFix = Date.distantPast
@@ -39,7 +56,13 @@ final class LocationService: NSObject, ObservableObject, CLLocationManagerDelega
         background = d.object(forKey: "background") as? Bool ?? true
         heightUnit = d.string(forKey: "height") ?? "Automatic"
         super.init()
-        do { ledger = try store.load(); loaded = true } catch { issue = error.localizedDescription }
+        do {
+            ledger = try store.load()
+            if let active { activity = active.activity }
+            loaded = true
+        } catch {
+            issue = error.localizedDescription
+        }
         manager.delegate = self
         manager.desiredAccuracy = kCLLocationAccuracyBest
         manager.pausesLocationUpdatesAutomatically = false
@@ -51,6 +74,9 @@ final class LocationService: NSObject, ObservableObject, CLLocationManagerDelega
     func orientation(_ orientation: CLDeviceOrientation) { manager.headingOrientation = orientation }
     func scene(active visible: Bool) {
         tick()
+        if visible && !foreground && !(background && active != nil) {
+            acceptFrom = Date()
+        }
         foreground = visible
         configure()
         if !visible { checkpoint() }
@@ -60,11 +86,15 @@ final class LocationService: NSObject, ObservableObject, CLLocationManagerDelega
         manager.allowsBackgroundLocationUpdates = background && active != nil && authorised
         manager.showsBackgroundLocationIndicator = manager.allowsBackgroundLocationUpdates
         if authorised && (foreground || manager.allowsBackgroundLocationUpdates) {
+            if previous == nil { quality = "Acquiring GPS" }
             manager.startUpdatingLocation()
             if foreground && CLLocationManager.headingAvailable() { manager.startUpdatingHeading() }
             else { manager.stopUpdatingHeading() }
         } else {
-            manager.stopUpdatingLocation(); manager.stopUpdatingHeading(); invalidate()
+            manager.stopUpdatingLocation()
+            manager.stopUpdatingHeading()
+            compass = nil
+            invalidate()
         }
     }
     func toggle() {
@@ -89,7 +119,11 @@ final class LocationService: NSObject, ObservableObject, CLLocationManagerDelega
             next.active = Trip(start: Date(), activity: activity)
             guard commit(next) else { return }
         }
-        anchor = nil; lastTick = .now; paused = false; slowSince = nil; configure()
+        motion.resetTrip()
+        lastTick = .now
+        paused = false
+        slowSince = nil
+        configure()
     }
     func clear() { var next = ledger; next.trips.removeAll(); _ = commit(next) }
     private func commit(_ next: Ledger) -> Bool {
@@ -101,6 +135,10 @@ final class LocationService: NSObject, ObservableObject, CLLocationManagerDelega
     private func tick() {
         let now = Date()
         if now.timeIntervalSince(previous?.timestamp ?? .distantPast) > 10 && previous != nil { invalidate(); quality = "GPS unavailable" }
+        if let heading = compass, now.timeIntervalSince(heading.timestamp) >= 15 {
+            compass = nil
+            updateBearing()
+        }
         let instant = ContinuousClock.now
         if active != nil && !paused && (foreground || background) {
             let elapsed = lastTick.duration(to: instant).components
@@ -110,11 +148,21 @@ final class LocationService: NSObject, ObservableObject, CLLocationManagerDelega
         if now.timeIntervalSince(lastSave) >= 10 { checkpoint() }
     }
     private func invalidate() {
-        previous = nil; anchor = nil; speed = nil; altitude = nil; bearing = nil; compass = nil; slowSince = nil; paused = false
+        motion = MotionFilter()
+        previous = nil
+        speed = nil
+        altitude = nil
+        slowSince = nil
+        updateBearing()
     }
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        let wasAuthorised = authorised
         authorization = manager.authorizationStatus
-        quality = authorised ? "Acquiring GPS" : "Location access required"
+        if !authorised {
+            quality = "Location access required"
+        } else if !wasAuthorised {
+            acceptFrom = Date()
+        }
         configure()
         if startAfterPermission && authorization != .notDetermined {
             startAfterPermission = false
@@ -125,60 +173,67 @@ final class LocationService: NSObject, ObservableObject, CLLocationManagerDelega
         invalidate(); quality = "GPS unavailable"
     }
     func locationManager(_ manager: CLLocationManager, didUpdateHeading newHeading: CLHeading) {
-        guard foreground, authorised, newHeading.headingAccuracy >= 0,
-              abs(newHeading.timestamp.timeIntervalSinceNow) < 15 else { return }
-        compass = newHeading
-        if (speed ?? 0) < 1.5 || (previous?.course ?? -1) < 0 {
-            bearing = headingDegrees(newHeading)
+        guard foreground, authorised else { return }
+        compass = newHeading.headingAccuracy >= 0 && abs(newHeading.timestamp.timeIntervalSinceNow) < 15
+            ? newHeading : nil
+        updateBearing()
+    }
+
+    private func updateBearing() {
+        if (speed ?? 0) >= 1.5, let course = previous?.course, (0..<360).contains(course) {
+            bearing = course
+        } else if let compass, abs(compass.timestamp.timeIntervalSinceNow) < 15 {
+            bearing = headingDegrees(compass)
+        } else {
+            bearing = nil
         }
     }
+
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         guard authorised && (foreground || (background && active != nil)) else { return }
         for fix in locations {
-            guard abs(fix.timestamp.timeIntervalSinceNow) < 15, fix.timestamp > newestFix else { continue }
-            guard fix.horizontalAccuracy >= 0, fix.horizontalAccuracy <= 50 else {
+            guard (-10...1).contains(fix.timestamp.timeIntervalSinceNow),
+                  fix.timestamp >= acceptFrom, fix.timestamp > newestFix else { continue }
+            guard CLLocationCoordinate2DIsValid(fix.coordinate), (0...50).contains(fix.horizontalAccuracy) else {
                 newestFix = fix.timestamp
                 invalidate()
                 quality = "Poor accuracy"
                 continue
             }
-            let dt = previous.map { fix.timestamp.timeIntervalSince($0.timestamp) } ?? 0
-            if dt > 10 { anchor = nil; speed = nil }
-            let delta = previous.map { fix.distance(from: $0) } ?? 0
-            let cap = activity == .walking ? 12.0 : (activity == .cycling ? 45.0 : 130.0)
-            if dt > 0 && dt <= 10 && delta > cap * dt + fix.horizontalAccuracy + (previous?.horizontalAccuracy ?? 0) { continue }
-            let measured: Double?
-            if fix.speed >= 0 && (fix.speedAccuracy < 0 || fix.speedAccuracy <= 5) { measured = fix.speed }
-            else if dt > 0 && dt <= 10 { measured = delta > max(3, fix.horizontalAccuracy * 0.7) ? delta / dt : 0 }
-            else { measured = nil }
-            if let measured, !SpeedFilter.plausible(measured, previous: speed, seconds: dt, distance: delta, uncertainty: fix.horizontalAccuracy, activity: activity) { continue }
+            let recording = active.map { fix.timestamp >= $0.start } ?? false
+            let sample = MotionFilter<CLLocation>.Sample(position: fix, time: fix.timestamp, accuracy: fix.horizontalAccuracy)
+            guard let reading = motion.accept(sample, speed: fix.speed, speedAccuracy: fix.speedAccuracy,
+                                              activity: activity, smoothing: smoothing, recording: recording,
+                                              distance: { $0.distance(from: $1) }) else { continue }
             newestFix = fix.timestamp
             previous = fix
             quality = fix.horizontalAccuracy <= 15 ? "GPS accurate" : "GPS fair"
-            let threshold = activity.stopSpeed
-            if let raw = measured {
-                let alpha = smoothing ? 1 - exp(-max(0.5, dt) / 1.2) : 1
-                speed = raw < threshold ? 0 : (speed.map { $0 + alpha * (raw - $0) } ?? raw)
-            } else { speed = nil }
-            altitude = fix.altitude.isFinite && fix.verticalAccuracy >= 0 && fix.verticalAccuracy <= 30 ? fix.altitude : nil
-            if (speed ?? 0) >= 1.5 && (0..<360).contains(fix.course) { bearing = fix.course }
-            else if let c = compass, abs(c.timestamp.timeIntervalSinceNow) < 15 { bearing = headingDegrees(c) }
-            else { bearing = nil }
-            guard let trip = active, fix.timestamp >= trip.start else { continue }
-            if let altitude { ledger.active?.include(altitude: altitude) }
-            if autoPause && measured != nil && (speed ?? 0) < threshold {
-                let start = slowSince ?? fix.timestamp
-                slowSince = start
-                paused = fix.timestamp.timeIntervalSince(start) >= 4
-            } else { slowSince = nil; paused = false }
-            guard !paused, let speed, speed >= threshold else { anchor = fix; continue }
-            ledger.active?.peak = max(trip.peak, speed)
-            if let origin = anchor {
-                let distance = fix.distance(from: origin)
-                guard distance >= max(2, min(12, fix.horizontalAccuracy * 0.65)) else { continue }
-                ledger.active?.metres += distance
+            speed = reading.displayed
+            altitude = fix.altitude.isFinite && (0...30).contains(fix.verticalAccuracy) ? fix.altitude : nil
+            updateBearing()
+            guard recording, var trip = active else { continue }
+            if let altitude { trip.include(altitude: altitude) }
+            if let raw = reading.speed {
+                if autoPause && raw < activity.stopSpeed {
+                    let start = slowSince ?? fix.timestamp
+                    slowSince = start
+                    if !paused && fix.timestamp.timeIntervalSince(start) >= 4 {
+                        ledger.active = trip
+                        tick()
+                        paused = true
+                        continue
+                    }
+                } else {
+                    slowSince = nil
+                    if paused { lastTick = .now }
+                    paused = false
+                }
+                if raw >= activity.stopSpeed {
+                    trip.peak = max(trip.peak, raw)
+                    trip.metres += reading.metres
+                }
             }
-            anchor = fix
+            ledger.active = trip
         }
     }
     private func headingDegrees(_ heading: CLHeading) -> Double? {
